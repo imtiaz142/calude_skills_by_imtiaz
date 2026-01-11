@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "WebSearch",
+      "Skill(skill-validator)",
+      "Bash(file:*)",
+      "Skill(skill-creator-pro)",
+      "Bash(wc:*)"
+    ]
+  }
+}

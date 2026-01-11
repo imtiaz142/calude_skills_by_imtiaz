@@ -1,0 +1,130 @@
+// src/lib/db.ts - Dexie Database Schema Template
+import Dexie, { type EntityTable } from "dexie";
+
+// ============================================================================
+// Entity Interfaces
+// ============================================================================
+
+export interface Tenant {
+  id: string;
+  name: string;
+  settings: Record<string, unknown>;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface User {
+  id: string;
+  tenantId: string;
+  email: string;
+  name: string;
+  role: string;
+  permissions: string[];
+  lastSyncAt: number;
+}
+
+export interface DataRecord {
+  id: string;
+  tenantId: string;
+  type: string;
+  data: Record<string, unknown>;
+  createdAt: number;
+  updatedAt: number;
+  deletedAt?: number;
+  version: number;
+  syncStatus: "synced" | "pending" | "conflict";
+}
+
+export interface SyncQueueItem {
+  id: string;
+  tenantId: string;
+  userId: string;
+  operation: "create" | "update" | "delete";
+  entity: string;
+  entityId: string;
+  data: Record<string, unknown>;
+  timestamp: number;
+  retryCount: number;
+  status: "pending" | "processing" | "completed" | "failed" | "conflict";
+  error?: string;
+  serverTimestamp?: number;
+}
+
+export interface AuditLog {
+  id: string;
+  tenantId: string;
+  userId: string;
+  action: string;
+  entity: string;
+  entityId?: string;
+  changes?: Record<string, unknown>;
+  timestamp: number;
+  synced: boolean;
+}
+
+// ============================================================================
+// Database Class
+// ============================================================================
+
+class AppDatabase extends Dexie {
+  tenants!: EntityTable<Tenant, "id">;
+  users!: EntityTable<User, "id">;
+  data!: EntityTable<DataRecord, "id">;
+  syncQueue!: EntityTable<SyncQueueItem, "id">;
+  auditLogs!: EntityTable<AuditLog, "id">;
+
+  constructor() {
+    super("OfflineFirstPWA");
+
+    this.version(1).stores({
+      tenants: "id, name, updatedAt",
+      users: "id, tenantId, email, role, lastSyncAt",
+      data: "id, tenantId, type, updatedAt, syncStatus, [tenantId+type], [tenantId+syncStatus]",
+      syncQueue: "id, tenantId, status, timestamp, [tenantId+status]",
+      auditLogs: "id, tenantId, userId, timestamp, synced, [tenantId+synced]",
+    });
+
+    // Add hooks for automatic timestamp updates
+    this.data.hook("creating", (primKey, obj) => {
+      obj.createdAt = obj.createdAt || Date.now();
+      obj.updatedAt = Date.now();
+      obj.version = obj.version || 1;
+      obj.syncStatus = obj.syncStatus || "pending";
+    });
+
+    this.data.hook("updating", (mods) => {
+      return { ...mods, updatedAt: Date.now() };
+    });
+  }
+}
+
+export const db = new AppDatabase();
+
+// ============================================================================
+// Database Utilities
+// ============================================================================
+
+export async function clearDatabase(): Promise<void> {
+  await db.delete();
+  await db.open();
+}
+
+export async function getDatabaseSize(): Promise<{
+  usage: number;
+  quota: number;
+  percentUsed: string;
+} | null> {
+  if (!navigator.storage?.estimate) return null;
+
+  const estimate = await navigator.storage.estimate();
+  return {
+    usage: estimate.usage ?? 0,
+    quota: estimate.quota ?? 0,
+    percentUsed: (((estimate.usage ?? 0) / (estimate.quota ?? 1)) * 100).toFixed(1),
+  };
+}
+
+export async function requestPersistentStorage(): Promise<boolean> {
+  if (!navigator.storage?.persist) return false;
+  return navigator.storage.persist();
+}

@@ -1,0 +1,229 @@
+// src/stores/auth-store.ts - Zustand Auth Store Template
+import { create } from "zustand";
+import { persist, createJSONStorage } from "zustand/middleware";
+import { db } from "@/lib/db";
+
+// ============================================================================
+// Types
+// ============================================================================
+
+interface User {
+  id: string;
+  tenantId: string;
+  email: string;
+  name: string;
+  role: string;
+}
+
+interface LoginCredentials {
+  email: string;
+  password: string;
+}
+
+interface AuthState {
+  // State
+  user: User | null;
+  accessToken: string | null;
+  permissions: string[];
+  tenantId: string | null;
+  isAuthenticated: boolean;
+  isLoading: boolean;
+  error: string | null;
+
+  // Actions
+  login: (credentials: LoginCredentials) => Promise<void>;
+  logout: () => Promise<void>;
+  refreshToken: () => Promise<boolean>;
+  clearError: () => void;
+
+  // Permission checks
+  hasPermission: (permission: string) => boolean;
+  hasAnyPermission: (permissions: string[]) => boolean;
+  hasAllPermissions: (permissions: string[]) => boolean;
+  hasRole: (role: string) => boolean;
+}
+
+// ============================================================================
+// Store Implementation
+// ============================================================================
+
+export const useAuthStore = create<AuthState>()(
+  persist(
+    (set, get) => ({
+      // Initial state
+      user: null,
+      accessToken: null,
+      permissions: [],
+      tenantId: null,
+      isAuthenticated: false,
+      isLoading: false,
+      error: null,
+
+      // Login action
+      login: async (credentials) => {
+        set({ isLoading: true, error: null });
+
+        try {
+          const response = await fetch("/api/auth/login", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(credentials),
+          });
+
+          if (!response.ok) {
+            const error = await response.json();
+            throw new Error(error.detail || "Login failed");
+          }
+
+          const data = await response.json();
+
+          // Store user in IndexedDB for offline access
+          await db.users.put({
+            id: data.user.id,
+            tenantId: data.user.tenant_id,
+            email: data.user.email,
+            name: data.user.name,
+            role: data.user.role,
+            permissions: data.permissions,
+            lastSyncAt: Date.now(),
+          });
+
+          set({
+            user: data.user,
+            accessToken: data.access_token,
+            permissions: data.permissions,
+            tenantId: data.user.tenant_id,
+            isAuthenticated: true,
+            isLoading: false,
+            error: null,
+          });
+        } catch (error) {
+          set({
+            isLoading: false,
+            error: error instanceof Error ? error.message : "Login failed",
+          });
+          throw error;
+        }
+      },
+
+      // Logout action
+      logout: async () => {
+        const { accessToken, tenantId } = get();
+
+        try {
+          // Notify server if online
+          if (navigator.onLine && accessToken) {
+            await fetch("/api/auth/logout", {
+              method: "POST",
+              headers: {
+                Authorization: `Bearer ${accessToken}`,
+                "X-Tenant-ID": tenantId || "",
+              },
+            }).catch(() => {
+              // Ignore errors - we're logging out anyway
+            });
+          }
+        } finally {
+          // Always clear local state
+          set({
+            user: null,
+            accessToken: null,
+            permissions: [],
+            tenantId: null,
+            isAuthenticated: false,
+            error: null,
+          });
+        }
+      },
+
+      // Refresh token
+      refreshToken: async () => {
+        const { tenantId } = get();
+
+        if (!navigator.onLine) {
+          return false;
+        }
+
+        try {
+          const response = await fetch("/api/auth/refresh", {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-Tenant-ID": tenantId || "",
+            },
+            credentials: "include",
+          });
+
+          if (!response.ok) {
+            // Token invalid, logout
+            await get().logout();
+            return false;
+          }
+
+          const data = await response.json();
+
+          set({
+            accessToken: data.access_token,
+            permissions: data.permissions,
+          });
+
+          return true;
+        } catch {
+          return false;
+        }
+      },
+
+      // Clear error
+      clearError: () => set({ error: null }),
+
+      // Permission checks
+      hasPermission: (permission) => {
+        const { permissions } = get();
+        if (permissions.includes("*")) return true;
+        return permissions.includes(permission);
+      },
+
+      hasAnyPermission: (perms) => {
+        const { hasPermission } = get();
+        return perms.some((p) => hasPermission(p));
+      },
+
+      hasAllPermissions: (perms) => {
+        const { hasPermission } = get();
+        return perms.every((p) => hasPermission(p));
+      },
+
+      hasRole: (role) => {
+        const { user } = get();
+        return user?.role === role;
+      },
+    }),
+    {
+      name: "auth-storage",
+      storage: createJSONStorage(() => sessionStorage),
+      partialize: (state) => ({
+        user: state.user,
+        permissions: state.permissions,
+        tenantId: state.tenantId,
+        isAuthenticated: state.isAuthenticated,
+        // Note: Don't persist accessToken in sessionStorage for security
+      }),
+    }
+  )
+);
+
+// ============================================================================
+// Helper Hooks
+// ============================================================================
+
+export function usePermission(permission: string): boolean {
+  return useAuthStore((state) => state.hasPermission(permission));
+}
+
+export function useRole(role: string): boolean {
+  return useAuthStore((state) => state.hasRole(role));
+}
+
+export function useTenantId(): string | null {
+  return useAuthStore((state) => state.tenantId);
+}
